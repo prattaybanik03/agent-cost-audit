@@ -1,30 +1,93 @@
-<h1 align="center">agent-cost-audit</h1>
+# agent-cost-audit
 
-<p align="center"><strong>How much do model routing and prompt caching really cut the cost of an AI coding agent, and does quality hold? Measured on 829 real API calls.</strong></p>
+How much model routing and prompt caching cut the API cost of an AI coding loop, with every answer checked by hidden tests in a no-network sandbox.
 
-<p align="center">
-  <a href="https://github.com/prattaybanik03/agent-cost-audit/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/prattaybanik03/agent-cost-audit/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Python 3.11 | 3.14" src="https://img.shields.io/badge/python-3.11%20%7C%203.14-blue">
-  <img alt="mypy" src="https://img.shields.io/badge/types-mypy-informational">
-  <img alt="ruff" src="https://img.shields.io/badge/lint-ruff-261230">
-  <img alt="Sandbox: Docker, no network" src="https://img.shields.io/badge/sandbox-docker%2C%20no%20network-2496ED">
-  <img alt="Anthropic API" src="https://img.shields.io/badge/models-Haiku%20%C2%B7%20Sonnet%20%C2%B7%20Opus%205.5-d97757">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
-</p>
+[![CI](https://github.com/prattaybanik03/agent-cost-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/prattaybanik03/agent-cost-audit/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+A team that runs a language model on coding work pays per token, and output tokens cost the most. Two levers promise to cut the bill: **routing** (sending each step to the cheapest model that can do it) and **prompt caching** (paying a reduced rate for a repeated prompt prefix). The risk is that the saving hides a drop in quality, or that the measurement behind the saving is quietly wrong.
+
+I ran 10 Python tasks, 5 times each, under 8 model and caching setups: 400 task runs in all. Haiku 5.5 on its own cost 96% less than Opus 5.5 and passed 50 of 50. Every other setup also passed 50 of 50, so the suite was too easy to separate the models on quality, and that limit sits next to every result below. No setup's first answer passed every time: first-try rates ran from 90% to 96%, so the test-and-fix loop, not the first answer, took every setup to 50 of 50.
+
+The repo holds the loop, the tasks and their hidden tests, a hard budget cap in code, a cost log for every call, the report script that writes every table here, and the measurement faults found along the way, with what each changed.
 
 ## At a glance
 
 | | |
 | --- | --- |
-| **The question** | On the same coding-agent workload, how much do model routing and prompt caching cut API cost, and does quality hold? |
-| **The answer** | The cheapest model was enough. Haiku 5.5 alone did the work for **96% less** than Opus 5.5 and passed every task. Routing (Opus plans, Haiku writes) saved 51%. Caching the system prompt saved a further 11% to 12%. |
-| **The catch** | Caching cannot touch output tokens, which were 73% to 91% of spend. Routing spent 95% of its budget on an Opus planning step that bought nothing measurable. The cheap route failed, and cost more than Opus, when its output limit was sized for the expensive model. |
-| **The evidence** | 10 tasks × 8 policies × 5 repetitions: 400 task runs, 829 real API calls, US$26.62. Hidden tests ran in a Docker sandbox with no network, and every figure here is generated from the logged run. 220 tests run in CI. |
-| **My role** | I set the question and the business case and made the product and architecture decisions. I directed AI coding agents through each stage, verified the numbers and shipped it. See [How this was built](#how-this-was-built). |
+| **Question** | On the same coding workload, how much do routing and prompt caching cut API cost, and does quality hold? |
+| **Answer** | On these ten tasks, the cheapest model was enough. Haiku alone cost $0.0557 per run of all ten tasks against $1.45 for Opus (-96%), and passed 50 of 50. Routing saved 51%. Caching saved 11% to 12% on each setup. |
+| **The catch** | Every setup passed 50 of 50, so the suite could not tell the models apart on quality. It says nothing about harder tasks. The raw call logs are not in the repo, so a reader can check the scripts and the tables, not the logs behind them. |
+| **Unchecked first answers** | First-try rates ran from 90% to 96% (all 95% intervals overlap). Only the test-and-fix loop brought every setup to 50 of 50. |
+| **Try it** | `uv sync && uv run pytest`: 220 tests, mock provider, no API key. The Docker sandbox tests skip until `uv run aca sandbox-build`. |
+| **Built by** | Me, directing AI coding agents. See [Credits](#credits-and-how-ai-agents-were-used). |
 
-![Mean API cost per task for each policy, uncached and cached, with pass rate: Opus $0.145, Sonnet $0.060, Haiku $0.006, Routed $0.072, every policy 100% pass](results/chart.png)
+![Bar chart of mean API cost per task for each policy, uncached and cached, with pass rate. Generated by the report script from the logged run.](results/chart.png)
 
-## The finding
+The chart shows the mean cost per task: the table's cost per run of all 10 tasks, divided by 10 ([`src/aca/report.py`](src/aca/report.py)).
+
+## Contents
+
+1. [Background and the question](#background-and-the-question)
+2. [What I built](#what-i-built)
+3. [How I tested it](#how-i-tested-it)
+4. [Results](#results)
+5. [What went wrong](#what-went-wrong)
+6. [What this does not show](#what-this-does-not-show)
+7. [What I'd recommend](#what-id-recommend)
+8. [Reproduce](#reproduce)
+9. [Evidence map](#evidence-map)
+10. [Outlook](#outlook)
+11. [Credits and how AI agents were used](#credits-and-how-ai-agents-were-used)
+12. [Licence](#licence)
+
+## Background and the question
+
+At the prices checked on 19 November 2026, Opus 5.5 output cost $20.00 per million tokens and Haiku 5.5 output cost $0.50 ([`docs/method.md`](docs/method.md#cost), from [`config/prices.yaml`](config/prices.yaml)). A gap that large makes "use the cheap model" tempting. It is only a saving if the cheap model's work still passes.
+
+So I asked one question: on a fixed coding workload, how much does each lever save, and does the pass rate hold? I set Opus as the **baseline** and ran every model tier as its own setup, so the study could show whether routing beat simply using the cheap model alone ([D2](docs/decisions.md#d2-opus-as-the-baseline-all-three-tiers-as-rows)).
+
+## What I built
+
+A **scripted AI coding loop**: plan, write, test, fix. It is not a tool-using agent. The model never calls a tool, reads a file or runs code. It returns text, the harness pulls out the code block, and the harness runs the tests ([`src/aca/agent.py`](src/aca/agent.py), [`src/aca/prompts.py`](src/aca/prompts.py)).
+
+```mermaid
+flowchart LR
+    T["Task spec<br/>(prompt.md)"] --> P["Plan"] --> W["Write"] --> S{"Hidden tests<br/>Docker, no network"}
+    S -- pass --> R["Task result"]
+    S -- "fail (max 2)" --> F["Fix"] --> S
+    POL[["Policy<br/>model per step,<br/>cache on or off"]] -.-> P & W & F
+    P & W & F --> API["Anthropic API<br/>Haiku / Sonnet / Opus 5.5"]
+    API --> L[("calls.jsonl<br/>tokens, cost, latency<br/>per call")]
+    B{{"Budget cap<br/>worst case reserved<br/>before every call"}} -.-> API
+    L --> REP["aca report<br/>tables, chart, README"]
+```
+
+A **policy** is one setup: which model handles each step, and whether the shared system prompt is cached. Every policy runs the same loop, the same tasks and the same system prompt of about 1,850 tokens at **effort** `medium` (the API setting for how much the model thinks; thinking is billed as output, [D3](docs/decisions.md#d3-effort-pinned-to-medium-for-every-call)).
+
+| Policy | Plan | Write | Fix 1 | Fix 2 |
+| --- | --- | --- | --- | --- |
+| `opus` (baseline) | Opus | Opus | Opus | Opus |
+| `sonnet` | Sonnet | Sonnet | Sonnet | Sonnet |
+| `haiku` | Haiku | Haiku | Haiku | Haiku |
+| `routed` | Opus | Haiku | Haiku | Opus |
+| `*_cached` | same as its pair, with `cache_control` on the system prompt | | | |
+
+Policies are data in [`config/run.yaml`](config/run.yaml). Each cached policy differs from its pair only by caching, which separates the effect of caching from the effect of routing. In `routed`, a second fix by Opus is an **escalation**.
+
+## How I tested it
+
+- **Workload.** Ten self-contained Python tasks in [`tasks/`](tasks): 3 easy, 4 medium, 3 hard. The model sees only the specification (`prompt.md`).
+- **Hidden tests.** Each task has a pytest file the model never sees directly (a fix attempt sees the failing output; see [What this does not show](#what-this-does-not-show)), with 15 to 138 tests, and a reference solution that never enters a prompt ([`docs/method.md`](docs/method.md#workload)).
+- **Test strength.** Every reference solution must pass and an empty one must fail. [`tests/test_task_strength.py`](tests/test_task_strength.py) plants 16 subtle bugs that the hidden tests must catch, and checks all 51 expected dates in the cron task against a brute-force oracle.
+- **Untrusted code.** Generated code runs in a fresh Docker container with no network, a read-only file system, a non-root user and resource limits. [`tests/test_sandbox.py`](tests/test_sandbox.py) checks the isolation rather than assuming it ([method](docs/method.md#sandbox)).
+- **Scoring.** A task passes only on a clean pytest summary, not on exit code alone ([D8](docs/decisions.md#d8-a-pass-needs-a-clean-pytest-summary)). The **first-try rate** is the share of task runs that passed with no fix attempt, with a 95% Wilson interval. Overlapping intervals mean the run does not show a difference.
+- **Cost.** Priced per call from the API's own token counts, never estimated. **Workload cost** is the mean cost of each task, summed over all ten.
+- **Repetitions.** 5 per task and policy, so 50 task runs per policy. The published run recorded commit `2c1f2c2` with no uncommitted changes ([`results/report.md`](results/report.md)).
+- **CI.** Every push runs lint, type checks, the sandbox build and all tests on Python 3.11 and 3.14, with the mock provider only ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Actions are pinned to commit SHAs and the sandbox base image to a digest ([`sandbox/Dockerfile`](sandbox/Dockerfile)).
+
+## Results
+
+Run `20261119T004705Z`: 400 of 400 task runs completed for $26.62 against a $75.00 cap ([`results/report.md`](results/report.md)). The tables between the markers are written by `aca report`, not by hand.
 
 <!-- results:start -->
 
@@ -50,42 +113,58 @@
 
 <!-- results:end -->
 
-What it means:
+What the numbers say, and what they don't:
 
-- **Start with the cheapest model and prove you need more.** On ten precisely specified tasks, Haiku's first-try pass rate (90%) sat inside Opus's 95% interval (84% to 98%). The run shows no quality difference for a 26-fold difference in cost.
-- **Routing is only as good as what it routes.** The routed policy kept Opus for planning on every task. That step was 95% of its spend, and Haiku never needed the Opus fix it was holding in reserve. It cost about 13 times as much as Haiku alone for the same pass rate.
-- **Caching is a real but bounded saving.** A cache read costs 5% to 10% of the input price, but here only the input side could shrink. Each cached policy paid the cache-write premium once or twice in about 100 calls, so the saving held from a cold start.
-- **A limit set for the expensive model can break the cheap one.** In a smoke test with a 16,000-token output limit, Haiku's replies on the hardest task were cut off mid-answer. The cached routed policy then spent **12% more** than cached Opus, and still failed. Raising the limit to 64,000 fixed it. That case is published separately in [`results/smoke-16k-limit/`](results/smoke-16k-limit/report.md), with n = 1, so read it as a case, not a rate.
+- **Unchecked first answers fail sometimes, for every model.** First-try rates sat between 90% and 96% for all eight policies, with fix attempts per policy between 2 and 5 ([`results/report.md`](results/report.md), headline table). Opus, the most expensive model here, still needed 3 fix attempts. Every interval overlaps, so no policy is shown to be better on first try. The pass rate of 50/50 belongs to the loop, not to any model's first answer.
+- **The cheapest model matched the dearest on these tasks.** Haiku's first-try rate of 90% sits inside Opus's interval of 84% to 98%.
+- **First-try rates moved between setups that differ only in caching.** `haiku` was at 90% and `haiku_cached` at 94%. Caching changes the price of the prompt, not its instructions, so read gaps of this size as run-to-run noise. That is what the overlapping intervals say.
+- **Routing paid for a step that bought nothing measurable.** In `routed`, the Opus planning step was 95% of spend, and no run escalated to Opus for a fix (escalations: 0). It cost $0.72 against Haiku's $0.0557 for the same 50/50.
+- **Caching is a real but bounded saving.** Output tokens were 73% to 91% of spend across all eight policies ([`results/report.md`](results/report.md), "Where the money goes"), and caching can only reduce the rest.
+- **One result cuts the other way.** For `sonnet`, the range over repetitions runs from -17% to +3%, so in at least one pairing of repetitions the cached policy cost more. Repetitions are independent, so the range shows spread, not a paired effect.
 
-Full tables (latency, cost by step, pass rate by task, rep-by-rep ranges): [`results/report.md`](results/report.md). Per-task data: [`results/summary.csv`](results/summary.csv).
+Latency, cost by step, pass rate by task and cost per passed task are in [`results/report.md`](results/report.md). Per-task data is in [`results/summary.csv`](results/summary.csv).
 
-## How it works
+## What went wrong
 
-```mermaid
-flowchart LR
-    T["Task spec<br/>(prompt.md)"] --> P["Plan"] --> W["Write"] --> S{"Hidden tests<br/>Docker, no network"}
-    S -- pass --> R["Task result"]
-    S -- "fail (max 2)" --> F["Fix"] --> S
-    POL[["Policy<br/>which model per step,<br/>cache on or off"]] -.-> P & W & F
-    P & W & F --> API["Anthropic API<br/>Haiku / Sonnet / Opus 5.5"]
-    API --> L[("calls.jsonl<br/>tokens, cost, latency<br/>per call")]
-    B{{"Budget cap<br/>worst-case reserved<br/>before every call"}} -.-> API
-    L --> REP["aca report<br/>tables, chart, README"]
-```
+Two faults distorted the measurement without raising any error, and a third broke the sandbox on Linux. Each one changed the design.
 
-Every policy runs the same loop, the same tasks and the same ~1,850-token system prompt at the same effort setting. Only the model per step, and whether the system prompt is cached, change.
+**A limit sized for the expensive model made the cheap one look bad.** In a **smoke test** (a small trial run before the full one: 2 tasks × 8 policies × 1 repetition), the output limit was 16,000 tokens. Haiku's replies on the hardest task were cut off mid-answer. In that one run per policy, both Haiku policies and both routed policies failed `h3_spreadsheet`, while both Opus and both Sonnet policies passed it. The logs show 3 replies per Haiku policy stopped at the limit ([`results/smoke-16k-limit/report.md`](results/smoke-16k-limit/report.md)). This was a measurement fault, not a quality result. I raised the limit to 64,000, streamed every call and added output-limit stops as their own column ([D4](docs/decisions.md#d4-output-allowance-of-64000-tokens-streamed)). With one run per policy, read it as one case, not a rate.
 
-| Policy | Plan | Write | Fix 1 | Fix 2 |
-| --- | --- | --- | --- | --- |
-| `opus` (baseline) | Opus | Opus | Opus | Opus |
-| `sonnet` | Sonnet | Sonnet | Sonnet | Sonnet |
-| `haiku` | Haiku | Haiku | Haiku | Haiku |
-| `routed` | Opus | Haiku | Haiku | Opus |
-| `*_cached` | same as its pair, with `cache_control` on the system prompt | | | |
+**A warm cache hid the cost of cache writes.** The first full run started within five minutes of earlier attempts. The independent review of the repository found that three of its four cached policies began warm and logged no cache writes at all. I discarded the run, labelled every system prompt with the policy and the run, and reran from cold ([D6](docs/decisions.md#d6-cache-entries-isolated-by-policy-and-by-run)). The discarded run cost $27.02. Its conclusions were not materially different: caching showed savings of 5% to 14%, against 11% to 12% from cold ([`docs/method.md`](docs/method.md#policies)). The fault was in the measurement, not the answer, and only the cold run is published.
 
-Cost is computed per call from the API's own token counts, priced from the published price list (source and date in [`config/prices.yaml`](config/prices.yaml)). The workload, the sandbox, the budget cap and the logging are in [`docs/method.md`](docs/method.md). The reasons behind each choice, and what each one gives up, are in [`docs/decisions.md`](docs/decisions.md).
+**The sandbox broke on Linux.** The first CI run exposed a Linux-only bug: the container user could not read the mounted folder, so every test run failed before pytest started. I reproduced it in a container and fixed it in commit [`850803e`](https://github.com/prattaybanik03/agent-cost-audit/commit/850803e), with a regression test, `test_workdir_is_readable_by_the_container_user` in [`tests/test_sandbox.py`](tests/test_sandbox.py). The published run used Docker on Windows, where the bug does not occur, so its results are unaffected (as the commit message records).
 
-## Quick start
+Other ways the measurement could mislead, and the guard on each (tested or enforced in code):
+
+| Risk | Guard |
+| --- | --- |
+| Generated code reaches the network, writes files or reads the API key | No-network, read-only, non-root container, checked by [`tests/test_sandbox.py`](tests/test_sandbox.py) |
+| Code exits 0 early, or skips the tests it would fail | A pass needs a clean pytest summary ([D8](docs/decisions.md#d8-a-pass-needs-a-clean-pytest-summary)), checked by [`tests/test_sandbox.py`](tests/test_sandbox.py) |
+| A different model silently answers a refused call | Refusal fallback off; a refusal counts as a failed step ([D5](docs/decisions.md#d5-refusal-fallback-off)) |
+| Parallel calls overshoot the budget | Worst-case cost reserved before every call, enforced in code ([D7](docs/decisions.md#d7-hard-budget-cap-with-worst-case-reservation), [`src/aca/budget.py`](src/aca/budget.py)) |
+
+## What this does not show
+
+- **Quality differences.** Every policy passed 50 of 50. Harder tasks are needed before the study can say when a cheaper model should not be used.
+- **Agent behaviour.** The loop has no tools, no file reads and no long history. Real agents usually carry larger prompts. That would likely make caching worth more than here, but this study did not test it.
+- **Fully hidden tests.** Hidden tests are hidden only until the first failure. A fix attempt sees the failing test output, truncated ([`src/aca/agent.py`](https://github.com/prattaybanik03/agent-cost-audit/blob/7146492/src/aca/agent.py#L97-L105), [`src/aca/sandbox.py`](src/aca/sandbox.py)), which can reveal expected values.
+- **Self-reported success.** The loop never asks the model whether its code will pass, so the study cannot say how far a model's own claim of success can be trusted.
+- **Checkable raw logs.** `results/raw/` is not committed ([`.gitignore`](.gitignore)). Every table comes from the logged run by script, but a reader cannot rerun the report on the published logs.
+- **Small n.** 50 task runs per policy. Differences smaller than the spread are not shown.
+- **Other settings.** One loop, one provider, one effort setting, prices as of 19 November 2026. Re-check [`config/prices.yaml`](config/prices.yaml) before relying on any dollar figure.
+- **Freedom from training-data overlap.** Reference solutions never enter a prompt, but they are public, so a future model may have seen them.
+
+## What I'd recommend
+
+For a team putting a model on coding work in production:
+
+1. **Never accept a first answer unchecked.** Even the most expensive model here failed its hidden tests on some first tries. Run tests on every answer and budget for one or two fix attempts.
+2. **Start with the cheapest model on your own tasks, and make the dearer one earn its place.** This suite could not separate them, so treat the 96% as a reason to test, not as a result for your workload. For scale, this whole matrix of 400 task runs was one run: $26.62, from 00:47 to 01:18 UTC on 19 November 2026 ([`results/report.md`](results/report.md)).
+3. **Check your output share before counting on caching.** Caching can only reduce the non-output part of your spend. Here output was 73% to 91% of spend, and caching saved 11% to 12%.
+4. **Size limits per model.** A limit set for one model can cut another off mid-answer and look like a quality drop.
+5. **Put the budget cap in code, and treat generated code as untrusted.** Reserve worst-case cost before each call, block the network, and do not trust exit codes.
+
+## Reproduce
 
 Needs Python 3.11+, [uv](https://docs.astral.sh/uv/) and Docker for the network-isolated sandbox.
 
@@ -95,14 +174,14 @@ uv run aca sandbox-build      # build the test sandbox image
 uv run pytest                 # 220 tests, mock provider only: no API key, no network calls
 ```
 
-Run the whole pipeline with the mock provider. There is no spend, and the token counts are estimates, so it proves the pipeline, not the numbers:
+The whole pipeline with the mock provider. There is no spend, and token counts are estimates, so it proves the pipeline, not the numbers:
 
 ```bash
 uv run aca run --provider mock --reps 1
 uv run aca report results/raw/<run_id> --out results/raw/mock-report
 ```
 
-A real run. Copy `.env.example` to `.env` and add an Anthropic API key first:
+A real run. Copy `.env.example` to `.env` and add an Anthropic API key first. The cap in [`config/run.yaml`](config/run.yaml) stops the run before any call that could pass it. The published run started at 00:47 UTC and finished at 01:18 UTC on 19 November 2026, and spent $26.62 ([`results/report.md`](results/report.md)).
 
 ```bash
 uv run aca run                                   # 10 tasks × 8 policies × 5 reps, capped in config/run.yaml
@@ -110,52 +189,33 @@ uv run aca report results/raw/<run_id> --readme README.md --site site
 uv run aca run --tasks e1_interval_merge --policies opus,haiku --reps 1 --cap 1   # a small slice
 ```
 
-## Repository layout
+## Evidence map
 
-```
-src/aca/        providers (Anthropic, mock), policies, agent loop, sandbox, pricing, budget, call log, report, CLI
-tasks/          10 tasks: prompt.md (what the model sees), test_task.py (hidden), reference.py (never in a prompt)
-config/         prices.yaml (source and date checked), run.yaml (policies, cap, effort, repetitions)
-results/        report.md, summary.csv, chart.png from the published run; smoke-16k-limit/ for the 16,000-limit case
-docs/           method.md, decisions.md
-site/           static results page (index.html, chart.png) built by `aca report --site`; vercel.json sets security headers
-tests/          220 tests: pricing, budget, loop, sandbox isolation, report, task strength
-sandbox/        Dockerfile for the test sandbox, base image pinned by digest
-```
+| Figure | File | Made by | Raw log |
+| --- | --- | --- | --- |
+| Cost, pass rate, first-try rate, fix attempts per policy | [`results/report.md`](results/report.md), [`results/readme-tables.md`](results/readme-tables.md) | `aca report` ([`src/aca/report.py`](src/aca/report.py)) | `results/raw/20261119T004705Z/`, not committed |
+| Caching on its own, spend by step, output share | [`results/report.md`](results/report.md) | `aca report` | same |
+| Per-task rows | [`results/summary.csv`](results/summary.csv) | `aca report` | same |
+| 16,000-token limit case | [`results/smoke-16k-limit/report.md`](results/smoke-16k-limit/report.md) | `aca report` | `20261118T231252Z`, not committed |
+| Discarded warm run: cost and savings | [`docs/method.md`](docs/method.md#policies), [`docs/decisions.md`](docs/decisions.md#d6-cache-entries-isolated-by-policy-and-by-run) | written record | not committed |
+| 16 planted bugs, 51 cron dates | [`tests/test_task_strength.py`](tests/test_task_strength.py) | pytest, in CI | n/a |
+| Prices and their date | [`config/prices.yaml`](config/prices.yaml) | checked by hand against the provider's price page | n/a |
 
-## Limits
+Each call log line holds tokens, cost, latency and stop reason, and no prompt or response text ([`docs/method.md`](docs/method.md#what-is-logged)).
 
-- **The tasks were too easy to separate the models on pass rate.** Every policy passed every task. First-try rates differ a little, inside the intervals. Harder tasks are the next step.
-- **Small n.** 50 task runs per policy. The tables report the spread, and differences smaller than it are not shown by this run.
-- **Prices as of 19 November 2026.** Re-check [`config/prices.yaml`](config/prices.yaml) before relying on any dollar figure.
-- **Synthetic, self-contained tasks.** Real agents read files and carry long histories, which makes the cached prefix larger and caching worth more than here.
-- **One loop, one provider, one effort setting.** A different harness, provider or effort level would give different numbers.
-- **One discarded run.** The first full run's cached policies started on a warm cache. It was discarded and rerun from cold. The details and cost are in [`docs/decisions.md`](docs/decisions.md#d6-cache-entries-isolated-by-policy-and-by-run).
-- **Public reference solutions.** They never enter a prompt, but a future model trained on public code could have seen them.
+## Outlook
 
-## What I'd do next
+The answer would change on tasks hard enough that some setups fail, so a harder tier of tasks is the next step (planned). Also planned: a budget-aware router that calls the strong model only when the task and the first test result say it is needed, and effort as a policy dimension. Further out, `aca ingest` would read real agent call logs in the same schema, starting with a multi-agent system from a university team project. It would go through a logging wrapper added there with the team's agreement, and only aggregated numbers would come into this repo.
 
-- **A budget-aware router** that predicts from the task and the first test result when the strong model is needed, instead of paying for it up front.
-- **`aca ingest`** for real agent call logs in the same schema, starting with a multi-agent system from a university team project. It would go through a logging wrapper added there with the team's agreement, and only aggregated numbers would come into this repo.
-- **Effort as a policy dimension,** and a small open model on rented GPUs as the cheap step.
-
-## How this was built
+## Credits and how AI agents were used
 
 I built this as the engineer in charge, directing AI coding agents the way a lead directs a team.
 
-- **I framed the problem and the business case.** I chose the question an AI spend-control product has to answer for a buyer, what result would be credible, and what the benchmark must not claim.
-- **I made the product and architecture decisions.** I chose the policy matrix, comparing all three model tiers with routing and caching twins, and set Opus as the baseline. I chose Anthropic models only for v1, the one provider interface, the hard budget cap with worst-case reservation, the Docker sandbox, the call-log schema and the rule that every published number comes from a logged run.
-- **I directed the work in stages.** I gave the agents a specification and acceptance criteria for each stage, reviewed what came back, and approved each stage before the next began.
-- **I verified it.** I ran the checks below, read the call logs behind the headline numbers, and had an independent agent, which had not seen the work, review the repository against my engineering standards before release.
-- **I changed the design when the evidence said so.** I raised the output limit after the smoke test, and turned off refusal fallback so no call could be served by a model other than the one under test. When the independent review found the first full run had started on a warm cache, I fixed the cache isolation and reran the benchmark from cold, rather than publish a caveated result.
-- **I shipped it.** I set the release gate, chose the licence and approved the release. The first CI run then exposed a Linux-only sandbox bug, which I reproduced in a container and fixed.
+- **I framed the problem and made the decisions.** The question, what result would be credible and what the benchmark must not claim. The design: the policy matrix with Opus as baseline, Anthropic models only for v1, one provider interface, the hard budget cap, the Docker sandbox, the call-log schema, and the rule that every published number comes from a logged run.
+- **I directed the agents in stages.** Each stage had a specification and acceptance criteria. I reviewed what came back and approved each stage before the next.
+- **I verified it, and changed the design on evidence.** I ran the checks, read the call logs behind the headline numbers, and had an independent agent, which had not seen the work, review the repository before publishing. The output limit and the cache isolation changed after the runs showed a problem (see [What went wrong](#what-went-wrong)). I turned refusal fallback off from the start, so no call could be served by a model other than the one under test ([D5](docs/decisions.md#d5-refusal-fallback-off)).
+- **I published it.** I chose the licence and made the repository public.
 
-The checks that back the numbers are all in [`tests/`](tests) and need no API key. CI runs them on every push:
+## Licence
 
-- a reference solution that must pass and an empty solution that must fail, for every task;
-- 16 planted bugs the hidden tests must catch;
-- a brute-force cross-check of all 51 expected dates in the cron task;
-- sandbox tests showing no network, no file writes, no visible API key, and no pass for code that exits early or skips tests;
-- the budget cap, pricing and cache accounting.
-
-CI also runs lint and type checks. CI actions are pinned to commit SHAs and the sandbox image to a digest. A dependency audit of the 45 locked packages found no known vulnerabilities on 19 November 2026.
+MIT. See [`LICENSE`](LICENSE).
